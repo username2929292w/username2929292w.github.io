@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Цветок для тебя</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:manipulation;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;cursor:pointer}
+#g{filter:blur(7px);mix-blend-mode:screen;opacity:.85;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Распускающийся цветок из текста"></canvas>
+<canvas id="g" aria-hidden="true"></canvas>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) {
+  try {
+    tg.ready();
+    tg.expand();
+    if (tg.setHeaderColor) tg.setHeaderColor('#000000');
+    if (tg.setBackgroundColor) tg.setBackgroundColor('#000000');
+  } catch (_) {}
+}
+
+const params = new URLSearchParams(location.search);
+const WORD = params.get('text') || "алена*";   // можно передать через ?text=...
+
+const c = document.getElementById('c'), x = c.getContext('2d');
+const g = document.getElementById('g'), gx = g.getContext('2d');
+let W, H, cell, cols, rows, scale, start = performance.now(), parts = null;
+
+function resize(){
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  for (const k of [c, g]) { k.width = W*d; k.height = H*d; k.getContext('2d').setTransform(d,0,0,d,0,0); }
+  const size = Math.min(W*0.96, H*0.8);
+  cell = size/96; cols = Math.ceil(W/cell); rows = Math.ceil(H/(cell*1.3));
+  scale = size*0.43;
+}
+addEventListener('resize', resize); resize();
+c.onclick = () => { start = performance.now(); parts = null; };
+
+// лепестки: количество, длина, ширина, раскрытие, поворот слоя, высота основания
+const LAYERS = [
+  [5, 1.22, .68, 1.30, 0,    0],
+  [5, 1.04, .54,  .95, .63,  .08],
+  [4, .86,  .46,  .66, .2,   .14],
+  [3, .66,  .36,  .42, 1.25, .18],
+  [3, .44,  .24,  .22, 2.3,  .20]
+];
+const ease = t => { t = Math.max(0, Math.min(1, t)); return t*t*(3-2*t); };
+
+function petal(L, i, u, v, bloom){
+  const [n, len, wid, open, off, base] = L;
+  const phi = i/n*Math.PI*2 + off;
+  const a = (.08 + (open-.08)*bloom) * (1.4 - .65*u);
+  const w = wid * Math.pow(Math.sin(Math.PI*Math.min(.96, u*.9+.04)), .55) * (.6 + .4*bloom);
+  const cup = v*v*w*.55;
+  const r = len*u*Math.sin(a) - cup*Math.cos(a)*.6 + .04;
+  const y = base + len*u*Math.cos(a) + cup + .07*Math.pow(u,4)*Math.cos(v*7);
+  return [Math.cos(phi)*r - Math.sin(phi)*v*w, y, Math.sin(phi)*r + Math.cos(phi)*v*w];
+}
+
+function view(p, yaw){
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), tilt = .98;
+  const X = p[0]*cy - p[2]*sy, Z = p[0]*sy + p[2]*cy, Y = p[1] - .35;
+  return [X, Y*Math.cos(tilt) - Z*Math.sin(tilt), Y*Math.sin(tilt) + Z*Math.cos(tilt)];
+}
+
+function build(t){
+  const bloom = ease((t-.3)/4.8), yaw = .3 + .3*Math.sin(t*.45);
+  const grow = .25 + .75*ease(t/2.5), buf = new Map(), NU = 12, NV = 10;
+  const STRIDE = 4096;
+  LAYERS.forEach((L, li) => {
+    for (let i = 0; i < L[0]; i++) {
+      const id = li*10+i, pts = [];
+      for (let a = 0; a <= NU; a++) for (let b = 0; b <= NV; b++) {
+        const u = a/NU, v = b/NV*2-1;
+        const round = u > .7 ? Math.sqrt(Math.max(.04, 1 - Math.pow((u-.7)/.32, 2))) : 1;
+        const p = view(petal(L,i,u,v*round,bloom).map(n => n*grow), yaw), k = 3.6/(3.6-p[2]);
+        pts.push({x:(W/2 + p[0]*scale*k)/cell, y:(H*.5 - p[1]*scale*k)/(cell*1.3), z:p[2], u, v});
+      }
+      const tri = (A,B,C) => {
+        const den = (B.y-C.y)*(A.x-C.x) + (C.x-B.x)*(A.y-C.y);
+        if (Math.abs(den) < 1e-6) return;
+        for (let sy = Math.ceil(Math.min(A.y,B.y,C.y)); sy <= Math.max(A.y,B.y,C.y); sy++)
+          for (let sx = Math.ceil(Math.min(A.x,B.x,C.x)); sx <= Math.max(A.x,B.x,C.x); sx++) {
+            const a = ((B.y-C.y)*(sx-C.x) + (C.x-B.x)*(sy-C.y))/den;
+            const b = ((C.y-A.y)*(sx-C.x) + (A.x-C.x)*(sy-C.y))/den, g = 1-a-b;
+            if (a < -.001 || b < -.001 || g < -.001) continue;
+            const z = a*A.z + b*B.z + g*C.z, key = sy*STRIDE + sx, old = buf.get(key);
+            if (old && old.z >= z) continue;
+            buf.set(key, {sx, sy, z, id, li, u:a*A.u+b*B.u+g*C.u, v:a*A.v+b*B.v+g*C.v});
+          }
+      };
+      for (let a = 0; a < NU; a++) for (let b = 0; b < NV; b++) {
+        const n = a*(NV+1)+b;
+        tri(pts[n], pts[n+1], pts[n+NV+1]); tri(pts[n+1], pts[n+NV+2], pts[n+NV+1]);
+      }
+    }
+  });
+  const out = [];
+  for (const [key, p] of buf) {
+    // тёмная щель там, где сверху лежит другой лепесток
+    const covered = [-1,1,-STRIDE,STRIDE].some(d => { const n = buf.get(key+d); return n && n.id !== p.id && n.z > p.z + .015; });
+    if (covered) continue;
+    const rim = p.u > .86 || Math.abs(p.v) > .84;
+    let col;
+    if (rim) col = p.u > .8 ? '#ffffff' : '#ffa6cf';
+    else if (p.u > .66) col = '#f5358a';
+    else if (p.u > .42) col = '#b81260';
+    else col = '#6a0836';
+    out.push({sx:p.sx, sy:p.sy, col});
+  }
+  return out;
+}
+
+function draw(now){
+  const t = ((now - start)/1000) % 15;
+  if (t < .1) parts = null;
+  x.clearRect(0,0,W,H);
+  x.font = `bold ${cell*1.55}px ui-monospace, Menlo, Consolas, monospace`;
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  const put = (col, sx, sy, px, py) => {
+    x.fillStyle = col;
+    const idx = ((sx + sy*3) % WORD.length + WORD.length) % WORD.length;
+    x.fillText(WORD[idx] || '*', px, py);
+  };
+  if (t < 12.5) {
+    for (const p of build(t)) put(p.col, p.sx, p.sy, p.sx*cell, p.sy*cell*1.3);
+  } else {
+    // цветок рассыпается
+    if (!parts) parts = build(12.5).map(p => ({...p,
+      vx:(Math.random()-.3)*90, vy:(Math.random()-.6)*60, ph:Math.random()*6}));
+    const d = t - 12.5;
+    x.globalAlpha = Math.max(0, 1 - d/2.3);
+    for (const p of parts)
+      put(p.col, p.sx, p.sy,
+        p.sx*cell + p.vx*d + Math.sin(d*3+p.ph)*8*d,
+        p.sy*cell*1.3 + p.vy*d + 18*d*d);
+    x.globalAlpha = 1;
+  }
+  gx.clearRect(0,0,W,H);
+  gx.drawImage(c,0,0,W,H);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
